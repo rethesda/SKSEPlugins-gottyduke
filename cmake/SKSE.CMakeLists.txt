@@ -42,6 +42,13 @@ if(NOT "${target_type}" STREQUAL "INTERFACE_LIBRARY")
 		PRIVATE
 			"$<$<CONFIG:RELWITHDEBINFO>:/Ob2>"
 	)
+	if(MSVC AND SKSE_USE_CUSTOM_CLIB)
+		# The legacy coroutine switch disables the standard library's <coroutine> definitions.
+		get_property(target_options TARGET ${target_project} PROPERTY COMPILE_OPTIONS)
+		list(REMOVE_ITEM target_options /await)
+		set_property(TARGET ${target_project} PROPERTY COMPILE_OPTIONS "${target_options}")
+		target_compile_definitions(${target_project} PRIVATE SKSEAPI=__cdecl)
+	endif()
 endif()
 endmacro()
 

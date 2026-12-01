@@ -292,24 +292,27 @@ Write-Host "`tDKScriptVersion $env:DKScriptVersion`t$Runtime`n"
 # @@CLib
 $CMakeLists = [System.Collections.ArrayList]::new(256)
 $CLibType = 'NG'
-if ($CustomCLib -and !(Test-Path "$env:CustomCommonLibSSEPath/CMakeLists.txt" -PathType Leaf)) {
-	$CustomCLib = $false
-	Write-Host "`t! CustomCLib invoked but target path does not contain valid CMakeLists!`n`t`t# Path: $($env:CustomCommonLibSSEPath)`n`tFallback to default CLib..." -ForegroundColor Orange
-}
+$CLibPath = $env:CommonLibSSEPath
 if ($CustomCLib) {
-	$env:CommonLibSSEPath = $env:CustomCommonLibSSEPath
+	$CLibPath = $env:CustomCommonLibSSEPath
+	if (!$CLibPath -or !(Test-Path -LiteralPath "$CLibPath/CMakeLists.txt" -PathType Leaf)) {
+		throw "CustomCommonLibSSEPath must point to a CommonLibSSE checkout containing CMakeLists.txt. Current value: '$CLibPath'."
+	}
 	$CLibType = 'Custom'
+	$CMakeLists.Add('set(SKSE_USE_CUSTOM_CLIB ON)') | Out-Null
 }
-elseif (!(Test-Path "$env:CommonLibSSEPath/CMakeLists.txt" -PathType Leaf)) {
+elseif (!(Test-Path "$CLibPath/CMakeLists.txt" -PathType Leaf)) {
 	Write-Host "`tNone of the CLib paths is valid!`n`tOR`n`tIncorrect Bootstrap" -ForegroundColor Red
 	Exit
 }
 
-$CMakeLists.Add("`nset(`ENV{CommonLibSSEPath} `"$(Normalize $env:CommonLibSSEPath)`")`n") | Out-Null
-$CMakeLists.Add((Add-Subdirectory "CommonLib-$CLibType" '$ENV{CommonLibSSEPath} "CLib"')) | Out-Null
+$CMakeLists.Add("`nset(`ENV{CommonLibSSEPath} `"$(Normalize $CLibPath)`")`n") | Out-Null
+$CMakeLists.Add((Add-Subdirectory "CommonLib-$CLibType" '"$ENV{CommonLibSSEPath}" "CLib"')) | Out-Null
 Write-Host "`t===> Rebasing for [$Runtime] Runtime <===`n" -ForegroundColor DarkYellow
-Copy-Item "$env:CommonLibSSEPath/CMakeLists.txt" "$env:CommonLibSSEPath/CMakeLists.txt.disabled" -Force -Confirm:$false -ErrorAction:SilentlyContinue | Out-Null
-Copy-Item "$PSScriptRoot/cmake/SKSE.CMakeLists.CLib.txt" "$env:CommonLibSSEPath/CMakeLists.txt" -Force -Confirm:$false -ErrorAction:SilentlyContinue | Out-Null
+if (!$CustomCLib) {
+	Copy-Item "$CLibPath/CMakeLists.txt" "$CLibPath/CMakeLists.txt.disabled" -Force -Confirm:$false -ErrorAction:SilentlyContinue | Out-Null
+	Copy-Item "$PSScriptRoot/cmake/SKSE.CMakeLists.CLib.txt" "$CLibPath/CMakeLists.txt" -Force -Confirm:$false -ErrorAction:SilentlyContinue | Out-Null
+}
 
 
 # @@Patch : Disable Visual Studio 17.6.0+ <BuildStlModules> using c++23 standard
@@ -331,6 +334,12 @@ $AcceptedSubfolder = @('Library', 'Plugins')
 $ExcludedSubfolder = 'Template|CommonLib'
 Write-Host "`tFinding CMake targets..."
 $ProjectVCPKG = [IO.File]::ReadAllText("$PSScriptRoot/cmake/vcpkg.json.in") | ConvertFrom-Json
+$CLibManifestPath = Join-Path $CLibPath 'vcpkg.json'
+if ($CustomCLib -and (Test-Path -LiteralPath $CLibManifestPath -PathType Leaf)) {
+	# The workspace manifest must carry the fork's spdlog options, including wide logging for REX.
+	$CLibManifest = [IO.File]::ReadAllText($CLibManifestPath) | ConvertFrom-Json
+	$ProjectVCPKG.dependencies += @($CLibManifest.dependencies | Where-Object { $_.name -eq 'spdlog' })
+}
 foreach ($subfolder in $AcceptedSubfolder) {
 	$CMakeLists.Add("`nset(GROUP `"$subfolder`")`n") | Out-Null
 	Get-ChildItem "$PSScriptRoot/$subfolder" -Directory | Where-Object {
@@ -374,7 +383,8 @@ foreach ($dep in $ProjectVCPKG.dependencies) {
 	$Deps += $tmp
 }
 $Deps = $Deps | Sort-Object -Unique
-$Header = @((Get-Date -UFormat '# !Rebuild generated @ %R %B %d'), "# DKScriptVersion $env:DKScriptVersion")
+$GeneratedAt = [DateTimeOffset]::Now.ToString('HH:mm MMMM dd', [Globalization.CultureInfo]::InvariantCulture)
+$Header = @("# !Rebuild generated @ $GeneratedAt", "# DKScriptVersion $env:DKScriptVersion")
 $Boiler = [IO.File]::ReadAllLines("$PSScriptRoot/cmake/SKSE.CMakeLists.txt")
 $CMakeLists = $Header + $Boiler + $CMakeLists
 $CMakeLists = $CMakeLists -replace '\sskse64', "`tSKSE64_$($Runtime.ToUpper())"
@@ -434,12 +444,13 @@ $CMake = & cmake.exe -B $PSScriptRoot/Build -S $PSScriptRoot --preset=$($Runtime
 	$_
 }
 
-if ($CMake[-2] -notlike '*Generating done*') {
+if ($LASTEXITCODE -ne 0) {
 	Write-Host "`tFailed generating solution!" -ForegroundColor Red
 	$CMake
+	exit 1
 }
 else {
-	Write-Host "`tFinished generating solution!`n`n`tYou may open the skse64.sln and starting coding." -ForegroundColor Green
+	Write-Host "`tFinished generating solution!`n`n`tOpen Build/SKSE64_$($Runtime.ToUpperInvariant()).sln in Visual Studio." -ForegroundColor Green
 
 	Invoke-Item "$PSScriptRoot/Build"
 
@@ -467,10 +478,8 @@ else {
 		}
 	}
 	if ($ExtraCMakeArgument) {
-		$Invocation += " -d"
-		foreach ($extraArg in $ExtraCMakeArgument) {
-			$Invocation += " $($extraArg)"
-		}
+		$QuotedArguments = $ExtraCMakeArgument | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }
+		$Invocation += " -d " + ($QuotedArguments -join ', ')
 	}
 
 	$Invocation += '"'
